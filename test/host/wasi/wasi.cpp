@@ -7948,3 +7948,250 @@ TEST(WasiTest, SockAcceptNonblockFlag) {
       << "The accepted socket fd should have NONBLOCK flag when "
          "sock_accept is called with __WASI_FDFLAGS_NONBLOCK";
 }
+
+TEST(WasiTest, FdFdstatSetRights) {
+  namespace fs = std::filesystem;
+
+  const auto Root = fs::path(
+      "wasmedge-wasi-setrights-" +
+      std::to_string(
+          std::chrono::steady_clock::now().time_since_epoch().count()));
+  struct RootCleanup {
+    fs::path Path;
+    ~RootCleanup() {
+      std::error_code Error;
+      fs::remove_all(Path, Error);
+    }
+  } Cleanup{Root};
+  std::error_code Error;
+  fs::remove_all(Root, Error);
+  Error.clear();
+  ASSERT_TRUE(fs::create_directories(Root / "sub", Error));
+  ASSERT_FALSE(Error);
+  {
+    std::ofstream File(Root / "sub" / "file.txt", std::ios::binary);
+    ASSERT_TRUE(File);
+    File << "hello";
+  }
+
+  WasmEdge::Host::WASI::Environ Env;
+  struct EnvCleanup {
+    WasmEdge::Host::WASI::Environ &Env;
+    ~EnvCleanup() { Env.fini(); }
+  } EnvGuard{Env};
+
+  WasmEdge::Runtime::Instance::ModuleInstance Mod("");
+  Mod.addHostMemory(
+      "memory", std::make_unique<WasmEdge::Runtime::Instance::MemoryInstance>(
+                    WasmEdge::AST::MemoryType(1)));
+  auto *MemInstPtr = Mod.findMemoryExports("memory");
+  ASSERT_NE(MemInstPtr, nullptr);
+  auto &MemInst = *MemInstPtr;
+  WasmEdge::Runtime::CallingFrame CallFrame(nullptr, &Mod);
+
+  WasmEdge::Host::WasiPathOpen WasiPathOpen(Env);
+  WasmEdge::Host::WasiFdFdstatGet WasiFdFdstatGet(Env);
+  WasmEdge::Host::WasiFdFdstatSetRights WasiFdFdstatSetRights(Env);
+  WasmEdge::Host::WasiFdRead WasiFdRead(Env);
+  WasmEdge::Host::WasiFdWrite WasiFdWrite(Env);
+  WasmEdge::Host::WasiFdSeek WasiFdSeek(Env);
+  WasmEdge::Host::WasiFdClose WasiFdClose(Env);
+
+  Env.init({"/:" + Root.string()}, "test"s, {}, {});
+
+  std::array<WasmEdge::ValVariant, 1> Errno;
+  constexpr int32_t RootFd = 3;
+  constexpr uint32_t FdStatPtr =
+      static_cast<uint32_t>(alignof(__wasi_fdstat_t) * 2);
+  constexpr uint32_t PathPtr = 128;
+  constexpr uint32_t OutFdPtr = 256;
+  constexpr uint32_t IOVecPtr = 264;
+  constexpr uint32_t NTransferPtr = 280;
+  constexpr uint32_t NewOffsetPtr = 288;
+  constexpr uint32_t BufPtr = 320;
+
+  const auto GetRights = [&](int32_t Fd) {
+    EXPECT_TRUE(WasiFdFdstatGet.run(
+        CallFrame, std::initializer_list<WasmEdge::ValVariant>{Fd, FdStatPtr},
+        Errno));
+    EXPECT_EQ(Errno[0].get<int32_t>(), __WASI_ERRNO_SUCCESS);
+    const auto *Stat = MemInst.getPointer<const __wasi_fdstat_t *>(FdStatPtr);
+    return std::pair<__wasi_rights_t, __wasi_rights_t>{
+        WasmEdge::EndianValue(Stat->fs_rights_base).le(),
+        WasmEdge::EndianValue(Stat->fs_rights_inheriting).le()};
+  };
+
+  EXPECT_TRUE(
+      WasiFdFdstatSetRights.run(CallFrame,
+                                std::initializer_list<WasmEdge::ValVariant>{
+                                    INT32_C(999), UINT64_C(0), UINT64_C(0)},
+                                Errno));
+  EXPECT_EQ(Errno[0].get<int32_t>(), __WASI_ERRNO_BADF);
+
+  constexpr uint64_t InvalidRightBit = UINT64_C(1) << 63;
+  EXPECT_TRUE(
+      WasiFdFdstatSetRights.run(CallFrame,
+                                std::initializer_list<WasmEdge::ValVariant>{
+                                    RootFd, InvalidRightBit, UINT64_C(0)},
+                                Errno));
+  EXPECT_EQ(Errno[0].get<int32_t>(), __WASI_ERRNO_INVAL);
+  EXPECT_TRUE(
+      WasiFdFdstatSetRights.run(CallFrame,
+                                std::initializer_list<WasmEdge::ValVariant>{
+                                    RootFd, UINT64_C(0), InvalidRightBit},
+                                Errno));
+  EXPECT_EQ(Errno[0].get<int32_t>(), __WASI_ERRNO_INVAL);
+
+  const auto FileRelPath = "sub/file.txt"sv;
+  writeString(MemInst, FileRelPath, PathPtr);
+  constexpr uint64_t WriteOnlyRights =
+      __WASI_RIGHTS_FD_WRITE | __WASI_RIGHTS_FD_SEEK;
+  EXPECT_TRUE(WasiPathOpen.run(CallFrame,
+                               std::initializer_list<WasmEdge::ValVariant>{
+                                   RootFd, UINT32_C(0), PathPtr,
+                                   static_cast<uint32_t>(FileRelPath.size()),
+                                   UINT32_C(0), WriteOnlyRights, UINT64_C(0),
+                                   UINT32_C(0), OutFdPtr},
+                               Errno));
+  ASSERT_EQ(Errno[0].get<int32_t>(), __WASI_ERRNO_SUCCESS);
+  int32_t WriteOnlyFd = -1;
+  ASSERT_TRUE(MemInst.loadValue(WriteOnlyFd, OutFdPtr));
+
+  EXPECT_TRUE(WasiFdFdstatSetRights.run(
+      CallFrame,
+      std::initializer_list<WasmEdge::ValVariant>{
+          WriteOnlyFd, static_cast<uint64_t>(__WASI_RIGHTS_FD_READ),
+          UINT64_C(0)},
+      Errno));
+  EXPECT_EQ(Errno[0].get<int32_t>(), __WASI_ERRNO_NOTCAPABLE);
+  EXPECT_EQ(GetRights(WriteOnlyFd).first,
+            static_cast<__wasi_rights_t>(WriteOnlyRights));
+  EXPECT_TRUE(WasiFdClose.run(
+      CallFrame, std::initializer_list<WasmEdge::ValVariant>{WriteOnlyFd},
+      Errno));
+  EXPECT_EQ(Errno[0].get<int32_t>(), __WASI_ERRNO_SUCCESS);
+
+  constexpr uint64_t FullFileRights =
+      __WASI_RIGHTS_FD_READ | __WASI_RIGHTS_FD_WRITE | __WASI_RIGHTS_FD_SEEK |
+      __WASI_RIGHTS_FD_TELL | __WASI_RIGHTS_FD_SYNC | __WASI_RIGHTS_FD_DATASYNC;
+  EXPECT_TRUE(WasiPathOpen.run(CallFrame,
+                               std::initializer_list<WasmEdge::ValVariant>{
+                                   RootFd, UINT32_C(0), PathPtr,
+                                   static_cast<uint32_t>(FileRelPath.size()),
+                                   UINT32_C(0), FullFileRights, UINT64_C(0),
+                                   UINT32_C(0), OutFdPtr},
+                               Errno));
+  ASSERT_EQ(Errno[0].get<int32_t>(), __WASI_ERRNO_SUCCESS);
+  int32_t FileFd = -1;
+  ASSERT_TRUE(MemInst.loadValue(FileFd, OutFdPtr));
+
+  const auto Payload = "world"sv;
+  writeString(MemInst, Payload, BufPtr);
+  auto CIOVec = MemInst.getSpan<__wasi_ciovec_t>(IOVecPtr, 1);
+  CIOVec[0].buf = WasmEdge::EndianValue(BufPtr).le();
+  CIOVec[0].buf_len =
+      WasmEdge::EndianValue(static_cast<__wasi_size_t>(Payload.size())).le();
+  EXPECT_TRUE(WasiFdWrite.run(CallFrame,
+                              std::initializer_list<WasmEdge::ValVariant>{
+                                  FileFd, IOVecPtr, UINT32_C(1), NTransferPtr},
+                              Errno));
+  EXPECT_EQ(Errno[0].get<int32_t>(), __WASI_ERRNO_SUCCESS);
+
+  EXPECT_TRUE(WasiFdSeek.run(CallFrame,
+                             std::initializer_list<WasmEdge::ValVariant>{
+                                 FileFd, INT64_C(0),
+                                 static_cast<uint32_t>(__WASI_WHENCE_SET),
+                                 NewOffsetPtr},
+                             Errno));
+  EXPECT_EQ(Errno[0].get<int32_t>(), __WASI_ERRNO_SUCCESS);
+
+  constexpr uint64_t NarrowedBase =
+      __WASI_RIGHTS_FD_SEEK | __WASI_RIGHTS_FD_SYNC;
+  EXPECT_TRUE(
+      WasiFdFdstatSetRights.run(CallFrame,
+                                std::initializer_list<WasmEdge::ValVariant>{
+                                    FileFd, NarrowedBase, UINT64_C(0)},
+                                Errno));
+  EXPECT_EQ(Errno[0].get<int32_t>(), __WASI_ERRNO_SUCCESS);
+  EXPECT_EQ(GetRights(FileFd).first,
+            static_cast<__wasi_rights_t>(NarrowedBase));
+
+  auto IOVec = MemInst.getSpan<__wasi_iovec_t>(IOVecPtr, 1);
+  IOVec[0].buf = WasmEdge::EndianValue(BufPtr).le();
+  IOVec[0].buf_len = WasmEdge::EndianValue(UINT32_C(5)).le();
+  EXPECT_TRUE(WasiFdRead.run(CallFrame,
+                             std::initializer_list<WasmEdge::ValVariant>{
+                                 FileFd, IOVecPtr, UINT32_C(1), NTransferPtr},
+                             Errno));
+  EXPECT_EQ(Errno[0].get<int32_t>(), __WASI_ERRNO_NOTCAPABLE);
+  EXPECT_TRUE(WasiFdWrite.run(CallFrame,
+                              std::initializer_list<WasmEdge::ValVariant>{
+                                  FileFd, IOVecPtr, UINT32_C(1), NTransferPtr},
+                              Errno));
+  EXPECT_EQ(Errno[0].get<int32_t>(), __WASI_ERRNO_NOTCAPABLE);
+
+  for (const uint64_t EscalatedBase :
+       {NarrowedBase | __WASI_RIGHTS_FD_TELL,
+        NarrowedBase | __WASI_RIGHTS_FD_DATASYNC,
+        static_cast<uint64_t>(__WASI_RIGHTS_FD_TELL),
+        static_cast<uint64_t>(__WASI_RIGHTS_FD_DATASYNC)}) {
+    EXPECT_TRUE(
+        WasiFdFdstatSetRights.run(CallFrame,
+                                  std::initializer_list<WasmEdge::ValVariant>{
+                                      FileFd, EscalatedBase, UINT64_C(0)},
+                                  Errno));
+    EXPECT_EQ(Errno[0].get<int32_t>(), __WASI_ERRNO_NOTCAPABLE);
+    EXPECT_EQ(GetRights(FileFd).first,
+              static_cast<__wasi_rights_t>(NarrowedBase));
+  }
+
+  EXPECT_TRUE(WasiFdClose.run(
+      CallFrame, std::initializer_list<WasmEdge::ValVariant>{FileFd}, Errno));
+  EXPECT_EQ(Errno[0].get<int32_t>(), __WASI_ERRNO_SUCCESS);
+
+  const auto SubDirPath = "sub"sv;
+  writeString(MemInst, SubDirPath, PathPtr);
+  constexpr uint64_t DirBase = __WASI_RIGHTS_PATH_OPEN;
+  constexpr uint64_t DirInheriting =
+      __WASI_RIGHTS_FD_SEEK | __WASI_RIGHTS_FD_TELL | __WASI_RIGHTS_FD_SYNC |
+      __WASI_RIGHTS_FD_DATASYNC;
+  EXPECT_TRUE(
+      WasiPathOpen.run(CallFrame,
+                       std::initializer_list<WasmEdge::ValVariant>{
+                           RootFd, UINT32_C(0), PathPtr,
+                           static_cast<uint32_t>(SubDirPath.size()),
+                           static_cast<uint32_t>(__WASI_OFLAGS_DIRECTORY),
+                           DirBase, DirInheriting, UINT32_C(0), OutFdPtr},
+                       Errno));
+  ASSERT_EQ(Errno[0].get<int32_t>(), __WASI_ERRNO_SUCCESS);
+  int32_t DirFd = -1;
+  ASSERT_TRUE(MemInst.loadValue(DirFd, OutFdPtr));
+
+  constexpr uint64_t NarrowedInheriting =
+      __WASI_RIGHTS_FD_SEEK | __WASI_RIGHTS_FD_SYNC;
+  EXPECT_TRUE(
+      WasiFdFdstatSetRights.run(CallFrame,
+                                std::initializer_list<WasmEdge::ValVariant>{
+                                    DirFd, DirBase, NarrowedInheriting},
+                                Errno));
+  EXPECT_EQ(Errno[0].get<int32_t>(), __WASI_ERRNO_SUCCESS);
+  EXPECT_EQ(GetRights(DirFd).second,
+            static_cast<__wasi_rights_t>(NarrowedInheriting));
+
+  for (const uint64_t EscalatedInheriting :
+       {NarrowedInheriting | __WASI_RIGHTS_FD_TELL,
+        NarrowedInheriting | __WASI_RIGHTS_FD_DATASYNC}) {
+    EXPECT_TRUE(
+        WasiFdFdstatSetRights.run(CallFrame,
+                                  std::initializer_list<WasmEdge::ValVariant>{
+                                      DirFd, DirBase, EscalatedInheriting},
+                                  Errno));
+    EXPECT_EQ(Errno[0].get<int32_t>(), __WASI_ERRNO_NOTCAPABLE);
+    EXPECT_EQ(GetRights(DirFd).second,
+              static_cast<__wasi_rights_t>(NarrowedInheriting));
+  }
+
+  EXPECT_TRUE(WasiFdClose.run(
+      CallFrame, std::initializer_list<WasmEdge::ValVariant>{DirFd}, Errno));
+  EXPECT_EQ(Errno[0].get<int32_t>(), __WASI_ERRNO_SUCCESS);
+}
