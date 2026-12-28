@@ -8729,3 +8729,106 @@ TEST(WasiTest, SockAcceptNonblockFlag) {
       << "The accepted socket fd should have NONBLOCK flag when "
          "sock_accept is called with __WASI_FDFLAGS_NONBLOCK";
 }
+
+TEST(WasiTest, FdFdstatSetRights) {
+  // Test fd_fdstat_set_rights.
+  //
+  //   1. An unknown descriptor fails with BADF.
+  //   2. A write-only file rejects adding FD_READ with NOTCAPABLE.
+  //   3. Stripped base FD_TELL or FD_DATASYNC cannot be re-added via FD_SEEK
+  //      or FD_SYNC.
+  //   4. Stripped inheriting FD_TELL or FD_DATASYNC cannot be re-added via
+  //      FD_SEEK or FD_SYNC.
+  SymlinkTestRoot Root("wasmedge-wasi-setrights");
+  std::error_code Error;
+  ASSERT_TRUE(std::filesystem::create_directory(Root.Path / "sub", Error));
+  ASSERT_FALSE(Error);
+  {
+    std::ofstream File(Root.Path / "sub" / "file.txt", std::ios::binary);
+    ASSERT_TRUE(File);
+    File << "hello";
+  }
+
+  WasmEdge::Host::WASI::Environ Env;
+  Env.init({"/:" + Root.Path.string()}, "test"s, {}, {});
+  constexpr __wasi_fd_t RootFd = 3;
+  constexpr __wasi_rights_t None = static_cast<__wasi_rights_t>(0);
+  constexpr __wasi_rights_t SeekAndSync =
+      __WASI_RIGHTS_FD_SEEK | __WASI_RIGHTS_FD_SYNC;
+  constexpr __wasi_rights_t AllFour =
+      SeekAndSync | __WASI_RIGHTS_FD_TELL | __WASI_RIGHTS_FD_DATASYNC;
+
+  // Reject unknown file descriptors.
+  {
+    auto Res = Env.fdFdstatSetRights(static_cast<__wasi_fd_t>(999), None, None);
+    ASSERT_FALSE(Res);
+    EXPECT_EQ(Res.error(), __WASI_ERRNO_BADF);
+  }
+
+  // Reject adding FD_READ to a write-only file descriptor.
+  {
+    auto FileRes = Env.pathOpen(
+        RootFd, "sub/file.txt"sv, static_cast<__wasi_lookupflags_t>(0),
+        static_cast<__wasi_oflags_t>(0), __WASI_RIGHTS_FD_WRITE, None,
+        static_cast<__wasi_fdflags_t>(0));
+    ASSERT_TRUE(FileRes);
+    auto Res = Env.fdFdstatSetRights(*FileRes, __WASI_RIGHTS_FD_READ, None);
+    ASSERT_FALSE(Res);
+    EXPECT_EQ(Res.error(), __WASI_ERRNO_NOTCAPABLE);
+    EXPECT_TRUE(Env.fdClose(*FileRes));
+  }
+
+  // Reject re-adding stripped implied base rights.
+  {
+    auto FileRes = Env.pathOpen(
+        RootFd, "sub/file.txt"sv, static_cast<__wasi_lookupflags_t>(0),
+        static_cast<__wasi_oflags_t>(0), AllFour, None,
+        static_cast<__wasi_fdflags_t>(0));
+    ASSERT_TRUE(FileRes);
+    ASSERT_TRUE(Env.fdFdstatSetRights(*FileRes, SeekAndSync, None));
+    __wasi_fdstat_t Stat{};
+    ASSERT_TRUE(Env.fdFdstatGet(*FileRes, Stat));
+    EXPECT_EQ(WasmEdge::EndianValue(Stat.fs_rights_base).le(), SeekAndSync);
+
+    for (const __wasi_rights_t Escalated :
+         {SeekAndSync | __WASI_RIGHTS_FD_TELL,
+          SeekAndSync | __WASI_RIGHTS_FD_DATASYNC}) {
+      auto Res = Env.fdFdstatSetRights(*FileRes, Escalated, None);
+      ASSERT_FALSE(Res);
+      EXPECT_EQ(Res.error(), __WASI_ERRNO_NOTCAPABLE);
+      ASSERT_TRUE(Env.fdFdstatGet(*FileRes, Stat));
+      EXPECT_EQ(WasmEdge::EndianValue(Stat.fs_rights_base).le(), SeekAndSync);
+    }
+    EXPECT_TRUE(Env.fdClose(*FileRes));
+  }
+
+  // Reject re-adding stripped implied inheriting rights on a directory.
+  {
+    constexpr __wasi_rights_t DirBase =
+        __WASI_RIGHTS_PATH_OPEN | __WASI_RIGHTS_FD_READDIR;
+    auto DirRes =
+        Env.pathOpen(RootFd, "sub"sv, static_cast<__wasi_lookupflags_t>(0),
+                     __WASI_OFLAGS_DIRECTORY, DirBase, AllFour,
+                     static_cast<__wasi_fdflags_t>(0));
+    ASSERT_TRUE(DirRes);
+    ASSERT_TRUE(Env.fdFdstatSetRights(*DirRes, DirBase, SeekAndSync));
+    __wasi_fdstat_t Stat{};
+    ASSERT_TRUE(Env.fdFdstatGet(*DirRes, Stat));
+    EXPECT_EQ(WasmEdge::EndianValue(Stat.fs_rights_inheriting).le(),
+              SeekAndSync);
+
+    for (const __wasi_rights_t Escalated :
+         {SeekAndSync | __WASI_RIGHTS_FD_TELL,
+          SeekAndSync | __WASI_RIGHTS_FD_DATASYNC}) {
+      auto Res = Env.fdFdstatSetRights(*DirRes, DirBase, Escalated);
+      ASSERT_FALSE(Res);
+      EXPECT_EQ(Res.error(), __WASI_ERRNO_NOTCAPABLE);
+      ASSERT_TRUE(Env.fdFdstatGet(*DirRes, Stat));
+      EXPECT_EQ(WasmEdge::EndianValue(Stat.fs_rights_inheriting).le(),
+                SeekAndSync);
+    }
+    EXPECT_TRUE(Env.fdClose(*DirRes));
+  }
+
+  Env.fini();
+}
